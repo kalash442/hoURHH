@@ -1,0 +1,473 @@
+name: Build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/ru/musicaxe src/main/resources
+          cat > pom.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ru.musicaxe</groupId>
+            <artifactId>MusicAxe</artifactId>
+            <version>1.0.0</version>
+            <packaging>jar</packaging>
+            <properties>
+              <maven.compiler.source>21</maven.compiler.source>
+              <maven.compiler.target>21</maven.compiler.target>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository>
+                <id>papermc</id>
+                <url>https://repo.papermc.io/repository/maven-public/</url>
+              </repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId>
+                <artifactId>paper-api</artifactId>
+                <!-- поставьте версию вашего сервера -->
+                <version>1.21.11-R0.1-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+          </project>
+          END_OF_FILE
+          cat > src/main/resources/plugin.yml <<'END_OF_FILE'
+          name: MusicAxe
+          version: 1.0.0
+          main: ru.musicaxe.MusicAxe
+          api-version: '1.21'
+          commands:
+            musicaxe:
+              description: Выдать музыкальный топор
+              usage: /musicaxe give [игрок]
+          permissions:
+            musicaxe.give: { default: op }
+          END_OF_FILE
+          cat > src/main/resources/config.yml <<'END_OF_FILE'
+          notes-needed: 7
+          slam:
+            max-damage: 40.0      # точное попадание (2 = одно сердце)
+            min-damage: 20.0      # на краю волны
+            radius: 6.0
+            cooldown-seconds: 60
+          cage:
+            min-damage: 10.0      # без нот
+            max-damage: 20.0      # со всеми нотами
+            range: 16
+            seconds: 4
+            cooldown-seconds: 30
+          END_OF_FILE
+          cat > src/main/java/ru/musicaxe/MusicAxe.java <<'END_OF_FILE'
+          package ru.musicaxe;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.*;
+          import org.bukkit.block.Block;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.entity.EntityDamageByEntityEvent;
+          import org.bukkit.event.entity.EntityDamageEvent;
+          import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.player.*;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.scheduler.BukkitRunnable;
+          import org.bukkit.util.RayTraceResult;
+          import org.bukkit.util.Transformation;
+          import org.bukkit.util.Vector;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          import java.util.*;
+
+          public class MusicAxe extends JavaPlugin implements Listener {
+              private final Map<UUID, Integer> notes = new HashMap<>();
+              private final Map<UUID, List<ItemDisplay>> orbit = new HashMap<>();
+              private final Map<String, Long> cooldowns = new HashMap<>();
+              private final Map<UUID, Location> caged = new HashMap<>();
+              private final Set<Entity> effects = new HashSet<>();
+              private boolean abilityDamage; // чтобы урон способностей не давал ноты
+
+              @Override
+              public void onEnable() {
+                  saveDefaultConfig();
+                  getServer().getPluginManager().registerEvents(this, this);
+                  // ноты кружат вокруг игрока, пока топор в руке
+                  getServer().getScheduler().runTaskTimer(this, this::updateOrbit, 1L, 1L);
+              }
+
+              @Override
+              public void onDisable() {
+                  effects.forEach(Entity::remove);
+                  effects.clear();
+              }
+
+              private static NamespacedKey key(String name) {
+                  return new NamespacedKey("musicaxe", name);
+              }
+
+              private static boolean isAxe(ItemStack item) {
+                  return item != null && item.hasItemMeta() && item.getItemMeta().hasItemModel()
+                          && key("music_axe").equals(item.getItemMeta().getItemModel());
+              }
+
+              private static Component text(String value, int color) {
+                  return Component.text(value).color(TextColor.color(color)).decoration(TextDecoration.ITALIC, false);
+              }
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  Player target = args.length >= 2 ? getServer().getPlayer(args[1])
+                          : (sender instanceof Player p ? p : null);
+                  if (args.length == 0 || !args[0].equalsIgnoreCase("give") || target == null) {
+                      sender.sendMessage(Component.text("/musicaxe give [игрок]"));
+                      return true;
+                  }
+                  ItemStack axe = new ItemStack(Material.NETHERITE_AXE);
+                  ItemMeta meta = axe.getItemMeta();
+                  meta.setItemModel(key("music_axe"));
+                  meta.displayName(text("Music Axe", 0xFF3CAA).decorate(TextDecoration.BOLD));
+                  Component line = text("                              ", 0xBE46FF).decorate(TextDecoration.STRIKETHROUGH);
+                  meta.lore(List.of(
+                          line,
+                          Component.text("ЛЕГЕНДАРНОЕ ОРУЖИЕ", NamedTextColor.GOLD)
+                                  .decorate(TextDecoration.BOLD).decoration(TextDecoration.ITALIC, false),
+                          Component.empty(),
+                          text("Топор, в котором живёт мелодия.", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Пассивно: Ноты", 0xFF3CAA),
+                          text("Каждый удар даёт ноту, максимум " + getConfig().getInt("notes-needed") + ".", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Способность: Нотный всплеск (ПКМ)", 0xFF3CAA),
+                          text("Нужны все ноты. Урон от 20 до 40:", 0xFFFFFF),
+                          text("чем точнее удар, тем сильнее.", 0xFFFFFF),
+                          text("Перезарядка: " + getConfig().getInt("slam.cooldown-seconds") + " секунд", 0xFFFFFF),
+                          Component.empty(),
+                          text("◆ Способность: Музыкальная клетка (Шифт + ПКМ)", 0xFF3CAA),
+                          text("Запирает врага на " + getConfig().getInt("cage.seconds") + " секунды, затем взрыв.", 0xFFFFFF),
+                          text("Урон от 10 до 20 по числу нот.", 0xFFFFFF),
+                          text("Перезарядка: " + getConfig().getInt("cage.cooldown-seconds") + " секунд", 0xFFFFFF),
+                          line));
+                  meta.setUnbreakable(true);
+                  axe.setItemMeta(meta);
+                  target.getInventory().addItem(axe);
+                  return true;
+              }
+
+              // ---------- накопление нот ----------
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onHit(EntityDamageByEntityEvent e) {
+                  if (abilityDamage || e.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK) return;
+                  if (!(e.getDamager() instanceof Player p) || !(e.getEntity() instanceof LivingEntity)
+                          || e.getEntity() instanceof ArmorStand || e.getFinalDamage() <= 0
+                          || !isAxe(p.getInventory().getItemInMainHand())) return;
+                  int max = getConfig().getInt("notes-needed");
+                  int now = Math.min(max, notes.getOrDefault(p.getUniqueId(), 0) + 1);
+                  notes.put(p.getUniqueId(), now);
+                  p.playSound(p, Sound.BLOCK_NOTE_BLOCK_BELL, 1f, 0.6f + now * 0.18f);
+                  p.sendActionBar(text("♫ " + now + "/" + max + (now == max ? "  ТОПОР ЗАРЯЖЕН!" : ""), 0xFF3CAA));
+              }
+
+              private void updateOrbit() {
+                  for (Player p : getServer().getOnlinePlayers()) {
+                      int count = isAxe(p.getInventory().getItemInMainHand()) && !p.isDead()
+                              ? notes.getOrDefault(p.getUniqueId(), 0) : 0;
+                      List<ItemDisplay> list = orbit.computeIfAbsent(p.getUniqueId(), id -> new ArrayList<>());
+                      list.removeIf(d -> !d.isValid() || d.getWorld() != p.getWorld() && removeNow(d));
+                      while (list.size() < count) {
+                          ItemDisplay d = spawn(p.getLocation(), "note", 0.35f);
+                          d.setBillboard(Display.Billboard.CENTER);
+                          list.add(d);
+                      }
+                      while (list.size() > count) remove(list.remove(list.size() - 1));
+                      for (int i = 0; i < list.size(); i++) {
+                          double a = p.getTicksLived() * 0.08 + Math.PI * 2 * i / list.size();
+                          Location at = p.getLocation().add(Math.cos(a), 1.2 + 0.15 * Math.sin(a * 3), Math.sin(a));
+                          at.setYaw(0);
+                          at.setPitch(0);
+                          list.get(i).teleport(at);
+                      }
+                  }
+              }
+
+              private boolean removeNow(Entity e) {
+                  remove(e);
+                  return true;
+              }
+
+              // ---------- использование ----------
+              @EventHandler
+              public void onUse(PlayerInteractEvent e) {
+                  Action a = e.getAction();
+                  if (e.getHand() != EquipmentSlot.HAND || !isAxe(e.getItem())) return;
+                  if (a != Action.RIGHT_CLICK_AIR && a != Action.RIGHT_CLICK_BLOCK) return;
+                  if (a == Action.RIGHT_CLICK_BLOCK) e.setUseItemInHand(org.bukkit.event.Event.Result.DENY); // не обтёсывать брёвна
+                  use(e.getPlayer());
+              }
+
+              @EventHandler
+              public void onUseEntity(PlayerInteractEntityEvent e) {
+                  if (e.getHand() == EquipmentSlot.HAND && !e.isCancelled()
+                          && isAxe(e.getPlayer().getInventory().getItemInMainHand())) use(e.getPlayer());
+              }
+
+              private void use(Player p) {
+                  if (caged.containsKey(p.getUniqueId())) return;
+                  int max = getConfig().getInt("notes-needed");
+                  int have = notes.getOrDefault(p.getUniqueId(), 0);
+                  if (p.isSneaking()) {
+                      LivingEntity target = findTarget(p);
+                      if (target == null) p.sendActionBar(text("Наведись на противника", 0xFFFFFF));
+                      else if (ready(p, "cage")) {
+                          notes.remove(p.getUniqueId());
+                          cage(p, target, have, max);
+                      }
+                  } else if (have < max) {
+                      p.sendActionBar(text("Нужно нот: " + have + "/" + max, 0xFFFFFF));
+                  } else if (ready(p, "slam")) {
+                      notes.remove(p.getUniqueId());
+                      slam(p);
+                  }
+              }
+
+              private boolean ready(Player p, String ability) {
+                  String k = p.getUniqueId() + ability;
+                  long now = System.currentTimeMillis();
+                  long left = cooldowns.getOrDefault(k, 0L) - now;
+                  if (left > 0) {
+                      p.sendActionBar(text("Перезарядка: " + (left / 1000 + 1) + " с", 0xFFFFFF));
+                      return false;
+                  }
+                  cooldowns.put(k, now + getConfig().getInt(ability + ".cooldown-seconds") * 1000L);
+                  return true;
+              }
+
+              private boolean valid(Player owner, Entity e) {
+                  if (!(e instanceof LivingEntity) || e instanceof ArmorStand || e.equals(owner) || e.isDead()) return false;
+                  if (e instanceof Player p) {
+                      return owner.getWorld().getPVP() && p.getGameMode() != GameMode.CREATIVE
+                              && p.getGameMode() != GameMode.SPECTATOR;
+                  }
+                  return true;
+              }
+
+              private LivingEntity findTarget(Player p) {
+                  Location eye = p.getEyeLocation();
+                  Vector dir = eye.getDirection();
+                  RayTraceResult hit = p.getWorld().rayTraceEntities(eye, dir, getConfig().getDouble("cage.range"),
+                          0.4, e -> valid(p, e) && !caged.containsKey(e.getUniqueId()));
+                  if (hit == null || !(hit.getHitEntity() instanceof LivingEntity target)) return null;
+                  double dist = hit.getHitPosition().distance(eye.toVector());
+                  if (p.getWorld().rayTraceBlocks(eye, dir, dist, FluidCollisionMode.NEVER, true) != null) return null;
+                  return target;
+              }
+
+              // true, если урон прошёл (не отменён защитой)
+              private boolean hurt(LivingEntity t, double amount, Player source) {
+                  double before = t.getHealth() + t.getAbsorptionAmount();
+                  t.setNoDamageTicks(0);
+                  abilityDamage = true;
+                  try {
+                      t.damage(amount, source);
+                  } finally {
+                      abilityDamage = false;
+                  }
+                  return t.getHealth() + t.getAbsorptionAmount() < before;
+              }
+
+              // ---------- эффекты ----------
+              private static Transformation size(float s) {
+                  return new Transformation(new Vector3f(), new Quaternionf(), new Vector3f(s, s, s), new Quaternionf());
+              }
+
+              private ItemDisplay spawn(Location at, String model, float scale) {
+                  ItemStack item = new ItemStack(Material.PAPER);
+                  ItemMeta meta = item.getItemMeta();
+                  meta.setItemModel(key(model));
+                  item.setItemMeta(meta);
+                  Location flat = at.clone();
+                  flat.setYaw(0);
+                  flat.setPitch(0);
+                  ItemDisplay display = at.getWorld().spawn(flat, ItemDisplay.class, d -> {
+                      d.setItemStack(item);
+                      d.setPersistent(false);
+                      d.setBrightness(new Display.Brightness(15, 15));
+                      d.setTeleportDuration(1);
+                      d.setTransformation(size(scale));
+                  });
+                  effects.add(display);
+                  return display;
+              }
+
+              private void grow(ItemDisplay d, float scale, int ticks) {
+                  later(() -> {
+                      if (!d.isValid()) return;
+                      d.setInterpolationDelay(0);
+                      d.setInterpolationDuration(ticks);
+                      d.setTransformation(size(scale));
+                  }, 2);
+              }
+
+              private void later(Runnable r, long ticks) {
+                  getServer().getScheduler().runTaskLater(this, r, ticks);
+              }
+
+              private void remove(Entity e) {
+                  effects.remove(e);
+                  e.remove();
+              }
+
+              // ---------- ПКМ: удар по земле ----------
+              private void slam(Player p) {
+                  World w = p.getWorld();
+                  Block looked = p.getTargetBlockExact(6);
+                  Vector flat = p.getLocation().getDirection().setY(0);
+                  if (flat.lengthSquared() < 0.01) flat = new Vector(0, 0, 1);
+                  Location center = looked != null
+                          ? looked.getLocation().add(0.5, 1.05, 0.5)
+                          : p.getLocation().add(flat.normalize().multiply(3)).add(0, 0.05, 0);
+                  double radius = getConfig().getDouble("slam.radius");
+                  double max = getConfig().getDouble("slam.max-damage");
+                  double min = getConfig().getDouble("slam.min-damage");
+                  p.swingMainHand();
+                  w.playSound(center, Sound.ITEM_MACE_SMASH_GROUND_HEAVY, 2f, 1f);
+                  w.playSound(center, Sound.BLOCK_NOTE_BLOCK_CHIME, 2f, 0.8f);
+
+                  ItemDisplay wave = spawn(center, "wave", 0.3f);
+                  grow(wave, (float) (radius * 2 / 3), 10); // модель волны шириной 3 блока
+                  later(() -> remove(wave), 16);
+                  for (int i = 0; i < 10; i++) {
+                      double a = Math.PI * 2 * i / 10;
+                      ItemDisplay note = spawn(center.clone().add(0, 0.3, 0), "note", 0.6f);
+                      note.setBillboard(Display.Billboard.CENTER);
+                      note.setTeleportDuration(12);
+                      later(() -> note.teleport(center.clone().add(Math.cos(a) * radius, 1.6, Math.sin(a) * radius)), 2);
+                      later(() -> remove(note), 18);
+                  }
+
+                  Set<UUID> hit = new HashSet<>();
+                  new BukkitRunnable() {
+                      int step = 1;
+
+                      @Override
+                      public void run() {
+                          double reach = radius * step / 6.0;
+                          for (Entity e : w.getNearbyEntities(center, radius, 3, radius)) {
+                              if (!valid(p, e)) continue;
+                              double dist = Math.hypot(e.getLocation().getX() - center.getX(),
+                                      e.getLocation().getZ() - center.getZ());
+                              if (dist > reach || !hit.add(e.getUniqueId())) continue;
+                              LivingEntity t = (LivingEntity) e;
+                              // ближе к точке удара = точнее = больнее
+                              double accuracy = 1 - Math.max(0, dist - 0.5) / Math.max(0.1, radius - 0.5);
+                              if (hurt(t, min + (max - min) * Math.max(0, accuracy), p)) {
+                                  Vector push = t.getLocation().toVector().subtract(center.toVector()).setY(0);
+                                  if (push.lengthSquared() > 0.01) t.setVelocity(push.normalize().multiply(0.8).setY(0.6));
+                              }
+                          }
+                          if (++step > 6) cancel();
+                      }
+                  }.runTaskTimer(this, 0L, 2L);
+              }
+
+              // ---------- Шифт + ПКМ: клетка ----------
+              private void cage(Player p, LivingEntity target, int have, int max) {
+                  UUID id = target.getUniqueId();
+                  World w = target.getWorld();
+                  target.leaveVehicle();
+                  Location lock = target.getLocation();
+                  caged.put(id, lock);
+                  boolean ai = target.hasAI();
+                  if (!(target instanceof Player)) target.setAI(false);
+                  float scale = (float) Math.max(1.0, target.getHeight() / 1.8);
+                  ItemDisplay cage = spawn(lock.clone().add(0, scale, 0), "cage", scale * 2);
+                  grow(cage, scale, 6);
+                  int duration = getConfig().getInt("cage.seconds") * 20;
+                  double min = getConfig().getDouble("cage.min-damage");
+                  double damage = min + (getConfig().getDouble("cage.max-damage") - min) * have / Math.max(1, max);
+
+                  new BukkitRunnable() {
+                      int tick = 0;
+
+                      @Override
+                      public void run() {
+                          boolean alive = caged.containsKey(id) && target.isValid() && !target.isDead() && target.getWorld() == w;
+                          if (!alive || ++tick > duration) {
+                              cancel();
+                              remove(cage);
+                              caged.remove(id);
+                              if (!(target instanceof Player)) target.setAI(ai);
+                              if (!alive) return;
+                              Location middle = target.getLocation().add(0, target.getHeight() / 2, 0);
+                              ItemDisplay burst = spawn(middle, "burst", 0.3f);
+                              burst.setBillboard(Display.Billboard.CENTER);
+                              grow(burst, 2f, 6);
+                              later(() -> remove(burst), 11);
+                              w.playSound(middle, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 1.2f);
+                              w.playSound(middle, Sound.BLOCK_NOTE_BLOCK_BELL, 2f, 2f);
+                              if (valid(p, target)) hurt(target, damage, p);
+                              return;
+                          }
+                          Location at = lock.clone();
+                          at.setYaw(target.getLocation().getYaw());
+                          at.setPitch(target.getLocation().getPitch());
+                          target.teleport(at);
+                          target.setVelocity(new Vector());
+                          target.setFallDistance(0);
+                          Location spin = lock.clone().add(0, scale, 0);
+                          spin.setYaw(tick * 9f);
+                          spin.setPitch(0);
+                          cage.teleport(spin);
+                          if (tick % 5 == 0) w.playSound(lock, Sound.BLOCK_NOTE_BLOCK_HARP, 1f, 0.5f + (tick % 40) / 26f);
+                      }
+                  }.runTaskTimer(this, 0L, 1L);
+              }
+
+              @EventHandler
+              public void onTeleport(PlayerTeleportEvent e) {
+                  if (e.getCause() == PlayerTeleportEvent.TeleportCause.ENDER_PEARL
+                          && caged.containsKey(e.getPlayer().getUniqueId())) e.setCancelled(true);
+              }
+
+              @EventHandler
+              public void onDeath(PlayerDeathEvent e) {
+                  notes.remove(e.getPlayer().getUniqueId());
+                  caged.remove(e.getPlayer().getUniqueId());
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent e) {
+                  UUID id = e.getPlayer().getUniqueId();
+                  notes.remove(id);
+                  caged.remove(id);
+                  List<ItemDisplay> list = orbit.remove(id);
+                  if (list != null) list.forEach(this::remove);
+              }
+          }
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: mvn -B package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MusicAxe
+          path: target/MusicAxe-*.jar
